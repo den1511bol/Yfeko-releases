@@ -1,0 +1,160 @@
+# Yfeko — APK и веб-версия собираются ВМЕСТЕ и публикуются ОДНОВРЕМЕННО (в публичном репозитории минуты Actions бесплатные).
+# Исходники НЕ хранятся здесь: сборка клонирует приватный Lotify.bot по токену только на время работы.
+# Запуск: вручную (Run workflow) или сам, раз в ~15 минут, если в main приватного репозитория изменилась папка yfeko/.
+# Разработчик: @yfeeeee
+name: "Yfeko: APK и веб вместе"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ветка или тег приватного Lotify.bot (по умолчанию main)"
+        default: "main"
+        required: true
+      publish:
+        description: "Опубликовать обе версии (иначе только проверка сборки)"
+        type: boolean
+        default: true
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: write         # публикация релизов latest-build (APK) и web-latest (веб) в этом репозитории
+
+concurrency:
+  group: yfeko-build
+  cancel-in-progress: false
+
+env:
+  SRC: den1511bol/Lotify.bot
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      sha: ${{ steps.c.outputs.sha }}
+      num: ${{ steps.c.outputs.num }}
+    steps:
+      - id: c
+        env:
+          SRC_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          REL_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          IN_REF: ${{ inputs.ref }}
+        run: |
+          REF="${IN_REF:-main}"
+          SHA=$(GH_TOKEN="$SRC_TOKEN" gh api "repos/$SRC/commits/$REF" -q .sha)
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Не удалось получить коммит $REF"; exit 1; }
+          BUILD=true
+          if [ "$EVENT" = "schedule" ]; then
+            # Автозапуск: собираем только если с прошлой сборки изменилась папка yfeko/ в main.
+            LAST=$(GH_TOKEN="$REL_TOKEN" gh release view web-latest --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/.*sha=\([0-9a-f]\{40\}\).*/\1/p' | head -1 || true)
+            if [ -n "$LAST" ]; then
+              if [ "$LAST" = "$SHA" ]; then BUILD=false
+              else
+                CH=$(GH_TOKEN="$SRC_TOKEN" gh api "repos/$SRC/compare/$LAST...$SHA" -q '.files[].filename' 2>/dev/null | grep -c '^yfeko/' || true)
+                [ "${CH:-0}" -gt 0 ] || BUILD=false
+              fi
+            fi
+          fi
+          # Номер сборки: не меньше уже выпущенного (в приватном репозитории шло 10000 + run_number)
+          CUR=$(GH_TOKEN="$REL_TOKEN" gh release view latest-build --repo "$GITHUB_REPOSITORY" --json body -q .body 2>/dev/null | sed -n 's/^build=//p' | head -1 || true)
+          N=$((10000 + GITHUB_RUN_NUMBER))
+          if [[ "$CUR" =~ ^[0-9]+$ ]] && [ "$N" -le "$CUR" ]; then N=$((CUR + 1)); fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"; echo "sha=$SHA" >> "$GITHUB_OUTPUT"; echo "num=$N" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF sha=$SHA build=$BUILD num=$N"
+
+  apk:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: den1511bol/Lotify.bot
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Подготовка SDL2
+        working-directory: yfeko
+        run: ./android/setup_sdl.sh
+      - name: Сборка debug-APK
+        working-directory: yfeko/android
+        run: gradle assembleDebug -PbuildNumber=${{ needs.check.outputs.num }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yfeko-apk
+          path: yfeko/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 1
+
+  web:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: den1511bol/Lotify.bot
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 3.1.74
+      - name: Сборка
+        working-directory: yfeko
+        run: |
+          emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-web -j4
+      - name: Архив
+        working-directory: yfeko/build-web
+        run: |
+          test -f index.html && test -f index.js && test -f index.wasm && test -f index.data
+          zip yfeko-web.zip index.html index.js index.wasm index.data
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yfeko-web
+          path: yfeko/build-web/yfeko-web.zip
+          retention-days: 1
+
+  publish:
+    # Публикуем только когда готовы ОБЕ сборки: так APK и веб всегда одной версии.
+    needs: [check, apk, web]
+    if: needs.check.outputs.build == 'true' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Публикация обеих версий
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ needs.check.outputs.num }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -e
+          # Релизы не удаляем (у игроков в этот момент проверка обновления получила бы 404): сначала файл, потом номер.
+          publish() {  # тег, файл, заголовок, описание
+            if gh release view "$1" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$1" "$2" --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$1" --repo "$GITHUB_REPOSITORY" --title "$3" --notes "$4"
+            else
+              gh release create "$1" "$2" --repo "$GITHUB_REPOSITORY" --title "$3" --notes "$4"
+            fi
+          }
+          cp out/yfeko-apk/app-debug.apk Yfeko.apk
+          cp out/yfeko-web/yfeko-web.zip yfeko-web.zip
+          publish web-latest yfeko-web.zip "Yfeko Web (проба)" "Закрытая веб-сборка для админ-пробы. sha=$SHA build=$N"
+          publish latest-build Yfeko.apk "Yfeko, сборка $N" "build=$N"
